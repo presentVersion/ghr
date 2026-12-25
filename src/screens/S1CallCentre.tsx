@@ -286,7 +286,7 @@ export function S1CallCentre({
 
             {hospitals.length === 0 ? (
               <p className="font-body text-[13px] text-on-surface-variant glass-sub rounded-md p-2.5 text-center">
-                Tap Locate on map
+                Tap Live GPS or click map
               </p>
             ) : (
               <div className="flex flex-col gap-1.5 overflow-y-auto min-h-0">

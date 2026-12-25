@@ -53,13 +53,27 @@ export function LiveRoutingMap({
 
   const [engine, setEngine] = useState<'google' | 'leaflet'>(GMAPS_KEY ? 'google' : 'leaflet');
   const [showTraffic, setShowTraffic] = useState(true);
-  const [geoStatus, setGeoStatus] = useState<'idle' | 'locating' | 'ready' | 'error'>('idle');
-  const [routeLabel, setRouteLabel] = useState<string>('Tap Locate for live GPS');
+  const [geoStatus, setGeoStatus] = useState<'idle' | 'locating' | 'live' | 'ready' | 'error'>('idle');
+  const [gpsMeta, setGpsMeta] = useState<{ accuracy?: number; speedKmh?: number }>({});
+  const [routeLabel, setRouteLabel] = useState<string>('Tap Live GPS for tracking');
   const [delayMin, setDelayMin] = useState<number>(0);
   const [nextTurn, setNextTurn] = useState<string>('');
   const [routeSource, setRouteSource] = useState<'google' | 'osrm' | null>(null);
+  const watchIdRef = useRef<number | null>(null);
+  const lastPushRef = useRef<{ ts: number; lat: number; lng: number } | null>(null);
+  const didDiscoverRef = useRef(false);
 
   const selected = hospitals.find((h) => h.id === selectedHospitalId) ?? null;
+
+  // Clean up live GPS watch on unmount
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current != null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, []);
 
   // Initialize Google Maps JS API (or fall back seamlessly to Leaflet)
   useEffect(() => {
@@ -395,26 +409,64 @@ export function LiveRoutingMap({
     }
   };
 
+  const stopLiveGps = () => {
+    if (watchIdRef.current != null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setGpsMeta({});
+    setGeoStatus('ready');
+    setRouteLabel((prev) => (prev.startsWith('GPS Live') ? 'GPS paused — tap to resume' : prev));
+  };
+
   const handleLocateAndFetchHospitals = () => {
     if (!navigator.geolocation) {
       setGeoStatus('error');
       setRouteLabel('Geolocation unavailable — click map to pin');
       return;
     }
+
+    // Toggle off if already streaming live GPS
+    if (watchIdRef.current != null) {
+      stopLiveGps();
+      return;
+    }
+
     setGeoStatus('locating');
-    setRouteLabel('Locating GPS…');
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { latitude, longitude } = pos.coords;
+    setRouteLabel('Starting live GPS…');
+    didDiscoverRef.current = false;
+    lastPushRef.current = null;
+
+    const handlePos = async (pos: GeolocationPosition) => {
+      const { latitude, longitude, accuracy, speed } = pos.coords;
+      const speedKmh = typeof speed === 'number' && speed > 0.3 ? Math.round(speed * 3.6) : undefined;
+      setGpsMeta({ accuracy: Math.round(accuracy), speedKmh });
+      setGeoStatus('live');
+
+      // Throttle Supabase + route updates to >=8s or >=40m movement
+      const now = Date.now();
+      const prev = lastPushRef.current;
+      const movedKm = prev ? haversineKm(prev.lat, prev.lng, latitude, longitude) : 99;
+      if (!prev || now - prev.ts >= 8000 || movedKm >= 0.04) {
+        lastPushRef.current = { ts: now, lat: latitude, lng: longitude };
         onLocationUpdate(latitude, longitude);
-        setGeoStatus('ready');
-        await runHospitalDiscovery(latitude, longitude);
+        if (!didDiscoverRef.current) {
+          didDiscoverRef.current = true;
+          await runHospitalDiscovery(latitude, longitude);
+        }
+      }
+    };
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        void handlePos(pos);
       },
       () => {
+        stopLiveGps();
         setGeoStatus('error');
         setRouteLabel('Location denied — click map to pin scene');
       },
-      { enableHighAccuracy: true, timeout: 10000 },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 },
     );
   };
 
@@ -448,10 +500,24 @@ export function LiveRoutingMap({
         <button
           type="button"
           onClick={handleLocateAndFetchHospitals}
-          className="pointer-events-auto min-h-[28px] px-2.5 rounded-full bg-white/95 border border-outline font-label text-[11px] font-bold text-on-surface inline-flex items-center gap-1 shadow-sm hover:border-primary/60"
+          className={`pointer-events-auto min-h-[28px] px-2.5 rounded-full border font-label text-[11px] font-bold inline-flex items-center gap-1 shadow-md transition-colors ${
+            geoStatus === 'live'
+              ? 'bg-emerald-600 text-white border-white/50'
+              : 'bg-white/95 text-on-surface border-outline hover:border-primary/60'
+          }`}
         >
-          <LocateFixed className="w-3.5 h-3.5 text-rose-deep" aria-hidden="true" />
-          <span>{geoStatus === 'locating' ? 'Locating…' : 'Locate'}</span>
+          {geoStatus === 'live' ? (
+            <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
+          ) : (
+            <LocateFixed className="w-3.5 h-3.5 text-rose-deep" aria-hidden="true" />
+          )}
+          <span>
+            {geoStatus === 'locating'
+              ? 'Locating…'
+              : geoStatus === 'live'
+              ? `Live GPS${gpsMeta.speedKmh != null ? ` · ${gpsMeta.speedKmh} km/h` : ''}`
+              : 'Live GPS'}
+          </span>
         </button>
       </div>
 
@@ -463,9 +529,14 @@ export function LiveRoutingMap({
         </div>
       )}
 
-      {/* Bottom Live ETA + Traffic Delay Badge */}
+      {/* Bottom Live ETA + Traffic Delay + GPS Accuracy Badge */}
       <div className={`absolute bottom-1.5 left-1.5 right-1.5 z-[400] px-2.5 ${compact ? 'py-1' : 'py-1.5'} rounded-full bg-white/95 backdrop-blur-md border border-outline/80 shadow-md flex items-center justify-center gap-1.5`}>
         <p className="font-label text-[11px] font-bold text-on-surface truncate">{routeLabel}</p>
+        {geoStatus === 'live' && gpsMeta.accuracy != null && (
+          <span className="px-1.5 py-0.5 rounded-full text-[9.5px] font-extrabold shrink-0 bg-emerald-500/12 text-emerald-700 font-mono tabular-nums">
+            ±{gpsMeta.accuracy}m
+          </span>
+        )}
         {selected && routeSource === 'google' && (
           <span
             className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-extrabold shrink-0 ${
